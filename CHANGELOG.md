@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.1 (unreleased)
+
+### Fixed
+
+- With webvtt-py 0.9.0, WebVTT text didn't come back as it was written. `to_vtt` with `include_speakers=True` wrote `&`, `<` and `>` in text as they are, so `AT&T <3 <b>bold</b>` was read back as `AT&T bold`, and text with `-->` raised `ValueError`. `from_vtt` decoded character references twice, in text and voice names, so `&amp;amp;` was read as `&` instead of `&amp;`. webvtt-py 0.6.0 to 0.8.0 weren't affected, and every version from 0.6.0 now gives the same results.
+- `from_vtt` reads two rare cases as WebVTT specifies: a tag broken across lines is a tag, so `<b` then `>split</b>` on the next line reads as `split`, not `<b >split`, and a voice span written that way gives the speaker; and a character reference split by a tag isn't decoded, so `&<b></b>amp;` reads as `&amp;`, not `&`.
+
 ## 0.2.0 (2026-11-07)
 
 **Pin:** `oatschema-adapters>=0.2,<0.3`. It needs `oatschema[validate]>=0.9.0.0,<0.10`, `webvtt-py>=0.6.0` and Python 3.11 or later.

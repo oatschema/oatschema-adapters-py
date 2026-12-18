@@ -17,6 +17,7 @@ _COMMENT = re.compile(r"(?:NOTE|STYLE|REGION)(?:[ \t]|$)")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _STAMP = r"(?:[0-9]+:)?[0-9]{1,2}:[0-9]{1,2}\.[0-9]{1,3}"
 _TIMING = re.compile(rf"\s*{_STAMP}\s*-->\s*{_STAMP}(?:\s.*)?")
+_VOICE_SPAN = re.compile(r"<v(?:\.\w+)*\s+([^>\s][^>]*)>")
 
 
 def _timing_lines(content: str) -> int:
@@ -51,6 +52,36 @@ def _voice(name: str) -> str:
     return html.escape(" ".join(name.split()), quote=False)
 
 
+def _text_parts(cue_text: str) -> list[str]:
+    parts = []
+    pos = 0
+    while True:
+        start = cue_text.find("<", pos)
+        end = cue_text.find(">", start + 1) if start >= 0 else -1
+        if end < 0:
+            break
+        parts.append(cue_text[pos:start])
+        pos = end + 1
+    parts.append(cue_text[pos:])
+    return [part.replace("\n", " ") for part in parts if part]
+
+
+def _plain_text(cue_text: str) -> str:
+    parts = _text_parts(cue_text)
+    filled = [index for index, part in enumerate(parts) if part.strip()]
+    if not filled:
+        return ""
+    parts = parts[filled[0] : filled[-1] + 1]
+    parts[0] = parts[0].lstrip()
+    parts[-1] = parts[-1].rstrip()
+    return "".join(html.unescape(part) for part in parts)
+
+
+def _voice_name(cue_text: str) -> str | None:
+    match = _VOICE_SPAN.match(cue_text)
+    return html.unescape(match[1].replace("\n", " ").strip()) if match else None
+
+
 @checked
 def to_vtt(
     record: dict[str, Any],
@@ -80,20 +111,17 @@ def to_vtt(
     if not segments:
         raise ValueError("The provided record does not contain any 'segments'.")
 
-    vtt = webvtt.WebVTT()
+    captions = []
     for segment in segments:
-        caption = webvtt.Caption(
-            start=clock(segment["start_time"]),
-            end=clock(segment["end_time"]),
-            text=_cue_text(segment["text"]),
-        )
+        text = _cue_text(segment["text"])
         if include_speakers:
             speaker = segment.get("speaker")
             if speaker and "name" in speaker:
-                caption.text = f"<v {_voice(speaker['name'])}>{caption.text}"
-        vtt.captions.append(caption)
+                text = f"<v {_voice(speaker['name'])}>{text}"
+        timing = f"{clock(segment['start_time'])} --> {clock(segment['end_time'])}"
+        captions.append(f"{timing}\n{text}\n" if text else f"{timing}\n")
 
-    return str(vtt.content)
+    return "WEBVTT\n\n" + "\n".join(captions)
 
 
 @checked
@@ -141,15 +169,14 @@ def from_vtt(
     segments = []
     texts = []
     for caption in vtt.captions:
-        text = html.unescape(caption.text.replace("\n", " ").strip())
+        text = _plain_text(caption.raw_text)
         segment: dict[str, Any] = {
             "text": text,
             "start_time": parse_clock(caption.start),
             "end_time": parse_clock(caption.end),
         }
-        voice = getattr(caption, "voice", None)
-        if voice:
-            name = html.unescape(voice.strip())
+        name = _voice_name(caption.raw_text)
+        if name is not None:
             segment["speaker"] = {"id": name, "name": name}
         segments.append(segment)
         texts.append(text)
