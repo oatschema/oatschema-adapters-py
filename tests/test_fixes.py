@@ -310,5 +310,5 @@ def test_vtt_text_cannot_end_or_add_a_caption(text: str) -> None:
     captions = webvtt.from_string(output).captions
     assert len(captions) == 2
     parsed = adapter.parse(output)
-    assert [segment["text"] for segment in parsed["segments"]] == [" ".join(text.split()), "after"]
+    assert [segment["text"] for segment in parsed["segments"]] == [re.sub("\n+", " ", text), "after"]
     assert parsed["segments"][0]["speaker"] == {"id": "A & <B> -->", "name": "A & <B> -->"}

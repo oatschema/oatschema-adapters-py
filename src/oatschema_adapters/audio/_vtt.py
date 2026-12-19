@@ -17,38 +17,113 @@ _COMMENT = re.compile(r"(?:NOTE|STYLE|REGION)(?:[ \t]|$)")
 _LINE_BREAK = re.compile(r"\r\n|\r|\n")
 _STAMP = r"(?:[0-9]+:)?[0-9]{1,2}:[0-9]{1,2}\.[0-9]{1,3}"
 _TIMING = re.compile(rf"\s*{_STAMP}\s*-->\s*{_STAMP}(?:\s.*)?")
+_ASCII_SPACES = re.compile(r"[ \t\n\f\r]+")
+_START_TAG = re.compile(r"([^ \t\n\f\r]*)[ \t\n\f\r]*(.*)", re.DOTALL)
+_NUMERIC_REFERENCE = re.compile(r"&#([xX][0-9a-fA-F]+|[0-9]+);?")
+_MAX_HOUR_DIGITS = 10
+_MAX_TEXT = 524_288
 
 
 def _timing_lines(content: str) -> int:
-    lines = _LINE_BREAK.split(content.removeprefix("\ufeff"))
-    timings = 0
-    block: list[str] = []
-    for number, line in enumerate([*lines, ""]):
-        if line.strip():
-            block.append(line)
-            continue
-        if block and not _COMMENT.match(block[0]):
-            is_header = block[0].startswith("WEBVTT")
-            found = 0
-            for text in block[1:] if is_header else block:
-                if _TIMING.fullmatch(text):
-                    found += 1
-                elif "-->" in text:
-                    raise ValueError(f"Failed to parse WebVTT content: a bad timing before line {number + 1}")
-            if not found and not is_header:
+    timings = found = 0
+    first = previous = ""
+    in_comment = False
+    for number, line in enumerate([*_LINE_BREAK.split(content.removeprefix("\ufeff")), ""]):
+        if not line:
+            if first and not found and not first.startswith("WEBVTT") and not _COMMENT.match(first):
                 raise ValueError(f"Failed to parse WebVTT content: the block before line {number + 1} has no timing")
             timings += found
-        block = []
+            found = 0
+            first = previous = ""
+            continue
+        if not previous.strip():
+            in_comment = _COMMENT.match(line) is not None
+        is_title = not previous.strip() and line.startswith("WEBVTT")
+        if not first and line.strip():
+            first = line
+        if _TIMING.fullmatch(line):
+            found += 1
+        elif "-->" in line and not in_comment and not is_title:
+            raise ValueError(f"Failed to parse WebVTT content: a bad timing on line {number + 1}")
+        previous = line
     return timings
 
 
-def _cue_text(text: str) -> str:
-    lines = [line for line in text.strip().splitlines() if line.strip()]
-    return html.escape("\n".join(lines), quote=False)
+def _text_lines(text: str) -> list[str]:
+    if "\x00" in text:
+        raise ValueError("A segment's text has a NUL character, which WebVTT can't hold.")
+    return [line for line in _LINE_BREAK.split(text) if line]
 
 
 def _voice(name: str) -> str:
-    return html.escape(" ".join(name.split()), quote=False)
+    if "\x00" in name:
+        raise ValueError("A speaker's name has a NUL character, which WebVTT can't hold.")
+    folded = _ASCII_SPACES.sub(" ", name).strip(" ")
+    if not folded:
+        raise ValueError(
+            "A speaker's name is empty or only spaces, tabs and line breaks, which a WebVTT voice span can't hold."
+        )
+    escaped = html.escape(folded, quote=False)
+    return escaped[:-1] + "&#45;" if escaped.endswith("--") else escaped
+
+
+def _timing(seconds: float) -> str:
+    stamp = clock(seconds)
+    if len(stamp.partition(":")[0]) > _MAX_HOUR_DIGITS:
+        raise ValueError(f"A time of {seconds} seconds is past 9999999999:59:59.999, the latest WebVTT time read back.")
+    return stamp
+
+
+def _text_parts(cue_text: str) -> list[str]:
+    parts = []
+    pos = 0
+    while True:
+        start = cue_text.find("<", pos)
+        end = cue_text.find(">", start + 1) if start >= 0 else -1
+        if end < 0:
+            break
+        parts.append(cue_text[pos:start])
+        pos = end + 1
+    parts.append(cue_text[pos:])
+    return [part.replace("\n", " ") for part in parts if part]
+
+
+def _plain_text(cue_text: str) -> str:
+    return "".join(_decoded(part) for part in _text_parts(cue_text))
+
+
+def _character(match: re.Match[str]) -> str:
+    digits = match[1]
+    base, most = 10, 7
+    if digits[0] in "xX":
+        digits, base, most = digits[1:], 16, 6
+    digits = digits.lstrip("0")
+    if len(digits) > most:
+        return "\ufffd"
+    value = int(digits or "0", base)
+    return html.unescape(f"&#{value};") or chr(value)
+
+
+def _decoded(text: str) -> str:
+    parts = []
+    pos = 0
+    for match in _NUMERIC_REFERENCE.finditer(text):
+        parts.append(html.unescape(text[pos : match.start()]))
+        parts.append(_character(match))
+        pos = match.end()
+    parts.append(html.unescape(text[pos:]))
+    return "".join(parts)
+
+
+def _voice_name(cue_text: str) -> str | None:
+    end = cue_text.find(">") if cue_text.startswith("<") else -1
+    if end < 0:
+        return None
+    match = _START_TAG.match(cue_text[1:end])
+    if match is None or match[1].split(".")[0] != "v":
+        return None
+    name = _ASCII_SPACES.sub(" ", _decoded(match[2])).strip(" ")
+    return name or None
 
 
 @checked
@@ -62,7 +137,9 @@ def to_vtt(
     """Convert an ``audio-transcription`` record to WebVTT captions, one per segment.
 
     Times are rounded to the nearest millisecond. ``&``, ``<`` and ``>`` in text and speaker names are written as
-    character references, and blank lines in text are removed, so no text can end a caption or start another.
+    character references, and empty lines in text are removed, so no text can end a caption or start another. As in
+    every WebVTT reader, each run of spaces, tabs and line breaks in a speaker's name becomes one space, and the name
+    is trimmed.
 
     Args:
         record: The record to convert.
@@ -71,7 +148,10 @@ def to_vtt(
         include_speakers: Mark each caption with its speaker's name, as a ``<v Name>`` voice span.
 
     Raises:
-        ValueError: The record has no segments.
+        ValueError: The record has no segments, has text with a NUL character, has a time of 10,000,000,000 hours or
+            more, or, unless ``validate`` is false, has over 524,288 characters of text in all. With
+            ``include_speakers``, also if a speaker's name has a NUL character, or is empty or only spaces, tabs and
+            line breaks.
         oatschema.ValidationError: The record doesn't conform to the schema.
     """
     check_record(record, "audio-transcription", validate=validate, version=schema_version)
@@ -80,20 +160,25 @@ def to_vtt(
     if not segments:
         raise ValueError("The provided record does not contain any 'segments'.")
 
-    vtt = webvtt.WebVTT()
+    captions = []
+    length = len(segments) - 1
     for segment in segments:
-        caption = webvtt.Caption(
-            start=clock(segment["start_time"]),
-            end=clock(segment["end_time"]),
-            text=_cue_text(segment["text"]),
-        )
+        lines = _text_lines(segment["text"])
+        length += len(" ".join(lines))
+        if validate and length > _MAX_TEXT:
+            raise ValueError(
+                f"The segments' text is over {_MAX_TEXT} characters in all, more than a record read back can hold. "
+                "Pass validate=False to export it anyway."
+            )
+        text = html.escape("\n".join(lines), quote=False)
         if include_speakers:
             speaker = segment.get("speaker")
             if speaker and "name" in speaker:
-                caption.text = f"<v {_voice(speaker['name'])}>{caption.text}"
-        vtt.captions.append(caption)
+                text = f"<v {_voice(speaker['name'])}>{text}"
+        timing = f"{_timing(segment['start_time'])} --> {_timing(segment['end_time'])}"
+        captions.append(f"{timing}\n{text}\n" if text else f"{timing}\n")
 
-    return str(vtt.content)
+    return "WEBVTT\n\n" + "\n".join(captions)
 
 
 @checked
@@ -107,8 +192,10 @@ def from_vtt(
 ) -> ParsedRecord:
     """Parse WebVTT captions into an ``audio-transcription`` record, with one segment per caption.
 
-    A caption's voice span (``<v Name>``) becomes the segment's speaker. WebVTT has nowhere to hold a speaker's id,
-    so the id is the name. Character references such as ``&amp;`` are decoded.
+    A voice span (``<v Name>``) at the start of a caption becomes the segment's speaker. WebVTT has nowhere to hold
+    a speaker's id, so the id is the name. Cue text is read as the WebVTT specification says: tags are removed,
+    character references such as ``&amp;`` are decoded, and a NUL character becomes U+FFFD. The one exception is a
+    ``<`` with no ``>`` after it, which is kept as text. Line breaks in text become spaces.
 
     Args:
         vtt_content: The WebVTT text.
@@ -141,15 +228,15 @@ def from_vtt(
     segments = []
     texts = []
     for caption in vtt.captions:
-        text = html.unescape(caption.text.replace("\n", " ").strip())
+        cue_text = caption.raw_text.replace("\x00", "\ufffd")
+        text = _plain_text(cue_text)
         segment: dict[str, Any] = {
             "text": text,
             "start_time": parse_clock(caption.start),
             "end_time": parse_clock(caption.end),
         }
-        voice = getattr(caption, "voice", None)
-        if voice:
-            name = html.unescape(voice.strip())
+        name = _voice_name(cue_text)
+        if name:
             segment["speaker"] = {"id": name, "name": name}
         segments.append(segment)
         texts.append(text)
