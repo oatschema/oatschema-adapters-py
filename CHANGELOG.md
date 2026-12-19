@@ -4,8 +4,28 @@
 
 ### Fixed
 
-- With webvtt-py 0.9.0, WebVTT text didn't come back as it was written. `to_vtt` with `include_speakers=True` wrote `&`, `<` and `>` in text as they are, so `AT&T <3 <b>bold</b>` was read back as `AT&T bold`, and text with `-->` raised `ValueError`. `from_vtt` decoded character references twice, in text and voice names, so `&amp;amp;` was read as `&` instead of `&amp;`. webvtt-py 0.6.0 to 0.8.0 weren't affected, and every version from 0.6.0 now gives the same results.
-- `from_vtt` reads two rare cases as WebVTT specifies: a tag broken across lines is a tag, so `<b` then `>split</b>` on the next line reads as `split`, not `<b >split`, and a voice span written that way gives the speaker; and a character reference split by a tag isn't decoded, so `&<b></b>amp;` reads as `&amp;`, not `&`.
+- With webvtt-py 0.9.0, WebVTT text didn't come back as it was written. `to_vtt` with `include_speakers=True` wrote `&`, `<` and `>` in text as they are, so `AT&T <3 <b>bold</b>` was read back as `AT&T bold`, and text with `-->` raised `ValueError`. `from_vtt` decoded character references twice, in text and voice names, so `&amp;amp;` was read as `&` instead of `&amp;`. webvtt-py 0.6.0 to 0.8.0 weren't affected. `to_vtt` and `from_vtt` now give the same results on every webvtt-py version from 0.6.0.
+- `to_vtt` with `include_speakers=True` writes a speaker's name ending in `--`, such as `Ann --`, with its last `-` as `&#45;`, so it reads back as written. 0.2.0 raised `ValueError`.
+- `to_vtt` raises `ValueError` for a time of 10,000,000,000 hours or more, which webvtt-py can't read back. 0.2.0 raised webvtt-py's `MalformedCaptionError` for these times, which isn't a `ValueError` on webvtt-py 0.6.0.
+
+### Changed
+
+- `to_vtt` keeps whitespace in text as written, except that line breaks read back as spaces and empty lines are left out. 0.2.0 trimmed text, left out lines of only whitespace, and turned characters such as U+2028 and form feed into line breaks.
+- `to_vtt` raises `ValueError` for over 524,288 characters of text in all, counting a space between segments, because the record read back would be invalid. `validate=False` still exports it. 0.2.0 wrote a file that `from_vtt` refused.
+- `to_vtt` raises `ValueError` for a NUL character in text or, with `include_speakers=True`, in a speaker's name. A WebVTT reader turns NUL into U+FFFD, so the text couldn't come back as written. 0.2.0 wrote it.
+- `to_vtt` with `include_speakers=True` raises `ValueError` for a speaker's name that is empty, or only spaces, tabs and line breaks. 0.2.0 wrote `<v >`, which reads back with no speaker.
+- `to_vtt` folds only spaces, tabs and line breaks in a speaker's name into single spaces, as WebVTT readers do, and keeps other whitespace, such as a no-break space, as written. 0.2.0 folded every kind of whitespace.
+- `from_vtt` reads captions as the WebVTT specification says, on every webvtt-py version, with one exception: a `<` with no `>` after it is kept as text, so `a < b` reads as `a < b`, where the specification drops the rest of the caption. These cases read differently from 0.2.0 with webvtt-py 0.6.0 to 0.8.0:
+  - Only an empty line ends a caption or a `NOTE`. 0.2.0 refused many files with a line of only spaces or tabs in one.
+  - Whitespace at the ends of a caption's text is kept. 0.2.0 trimmed it.
+  - A tag broken across lines is a tag: `<b` then `>split</b>` on the next line reads as `split`, not `<b >split`. A voice span written that way gives the speaker.
+  - A character reference split by a tag isn't decoded: `&<b></b>amp;` reads as `&amp;`, not `&`.
+  - A character reference to a control character or a noncharacter, such as `&#1;`, `&#x81;` or `&#xFFFE;`, gives that character instead of nothing.
+  - A NUL character reads as U+FFFD, as it already did with webvtt-py 0.9.0.
+  - A voice span's classes can hold any character, and can be empty: `<v.loud-x Ann>` and `<v. Ann>` give the speaker `Ann`, not none.
+  - Each run of spaces, tabs and line breaks in a voice name becomes one space, and the name is trimmed, after its character references are decoded: `<v Ann  Lee>` gives `Ann Lee`, and `<v Ann&#32;>` gives `Ann`. Other whitespace, such as a no-break space at the end of a name, is kept.
+  - Only a space, tab or line break ends a voice span's tag name, so `<v Ann>` written with a no-break space after `v` gives no speaker, not `Ann`.
+  - A voice name that is empty once its character references are decoded, such as `<v &#32;>`, gives no speaker, not a speaker named ` `.
 
 ## 0.2.0 (2026-11-07)
 
